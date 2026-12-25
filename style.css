@@ -1,7 +1,7 @@
 /* ==========================================================
    Tournamake - styles
    Sommaire : 1. Thèmes  2. Base  3. Composants communs
-              4. Écrans (accueil, joueurs)  5. Tableau
+              4. Écrans (accueil, joueurs, poules)  5. Tableau
               6. Match en direct et fenêtres  7. Divers  8. Mobile
    ========================================================== */
 
@@ -227,6 +227,58 @@ input[type=text] {
   border: 2px dashed var(--line);
   border-radius: 12px;
 }
+
+/* Poules : les matchs reprennent les cartes du tableau (section 5) */
+.pools {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr));
+  align-items: start;
+  gap: 24px;
+  width: 100%;
+  max-width: 1200px;
+  margin-top: 24px;
+}
+.pool { max-width: none; padding: 20px; }
+.pool h2 { margin-bottom: 10px; }
+.pools-footer { width: 100%; max-width: 520px; margin-top: 28px; text-align: center; }
+
+.standings { width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 0; }
+.standings th, .standings td { width: 44px; padding: 6px 4px; text-align: center; }
+.standings th:nth-child(2) { width: auto; text-align: left; }
+.standings th:first-child, .standings td:first-child { width: 32px; }
+.standings thead th { font-size: 13px; font-weight: 600; color: var(--muted); }
+.standings abbr { text-decoration: none; }
+.standings tbody > tr > * { border-top: 1.5px solid var(--line); }
+.standings td { font-weight: 600; }
+.standings .player-label { min-width: 0; }
+.standings .is-qualified > * { color: var(--win); background: var(--win-bg); }
+
+.pool-matches {
+  --scale: 1;
+  --card-width: 100%;
+  --row-height: 40px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 36px 16px;
+  margin: 20px 0 26px;
+}
+.pool-matches .match { min-width: 0; }
+.pool-matches .player { min-width: 0; }
+
+/* Réglages des poules (fenêtre de lancement) */
+.setting { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; font-weight: 600; }
+.setting-options { display: flex; gap: 8px; }
+.setting-btn {
+  width: 44px;
+  height: 44px;
+  font-weight: 800;
+  background: var(--surface);
+  border: 2px solid var(--ink);
+  border-radius: 12px;
+  cursor: pointer;
+}
+.setting-btn[aria-pressed="true"] { color: var(--accent-ink); background: var(--accent); }
+.setting-preview { margin: 4px 0 18px; font-size: 14px; color: var(--muted); }
 
 /* ---------- 5. Tableau ----------
    --scale (défini en ligne par app.js) agrandit le tableau quand il y a peu de joueurs. */
@@ -500,7 +552,7 @@ input[type=text] {
 
 /* ---------- 8. Adaptations écran tactile et mobile ---------- */
 @media (pointer: coarse) {
-  .bracket { --row-height: max(44px, calc(40px * var(--scale))); }
+  .bracket, .pool-matches { --row-height: max(44px, calc(40px * var(--scale))); }
   .result-btn { width: max(30px, calc(24px * var(--scale))); height: max(30px, calc(24px * var(--scale))); }
 }
 

@@ -7,8 +7,8 @@
    1. Constantes
    2. État de l'application et sauvegarde
    3. Outils généraux
-   4. Logique du tournoi (tableau, vainqueurs, scores)
-   5. Affichage : écrans, tableau, fenêtres
+   4. Logique du tournoi (tableau, vainqueurs, scores, poules)
+   5. Affichage : écrans, poules, tableau, fenêtres
    6. Actions (clics, formulaires)
    7. Export / import
    8. Thème, notifications, démarrage
@@ -25,6 +25,12 @@ const MAX_SCORE = 999;
 const MAX_IMPORT_FILE_SIZE = 2000000; // octets
 const BRACKET_SIZES = [2, 4, 8, 16, 32];
 
+// Poules
+const MIN_POOL_SIZE = 3;
+const MIN_POOL_PLAYERS = 2 * MIN_POOL_SIZE; // il faut au moins deux poules
+const POOL_SIZE_OPTIONS = [3, 4, 5];
+const QUALIFIER_OPTIONS = [1, 2];
+
 // Dimensions utilisées pour calculer l'agrandissement du tableau (doivent suivre style.css)
 const CARD_WIDTH = 190;
 const COLUMN_GAP = 48;
@@ -35,21 +41,28 @@ const CONFETTI_COLORS = ["#f5b301", "#5b5bf0", "#ee5fa7", "#1f9d55", "#ff7a45"];
 /* ---------- 2. État de l'application et sauvegarde ----------
 
    state = {
-     phase:   "name" | "players" | "bracket"   écran affiché
+     phase:   "name" | "players" | "pools" | "bracket"   écran affiché
      name:    nom du tournoi
      players: liste des noms, dans l'ordre saisi
      slots:   places du 1er tour (nom ou null pour "exempt"), deux places consécutives = un match
      choices: choices[tour][match] = "a" | "b" | null   vainqueur désigné ("a" = joueur du haut)
      scores:  scores[tour][match]  = [pointsA, pointsB] | null
-     live:    match ouvert dans la fenêtre de score : { round, index, draft? } | null
+     pools:   poules (liste vide si le tournoi se joue en tableau direct), chacune :
+              { players, choices, scores, lots }
+              choices et scores suivent l'ordre de poolPairings(), lots = tirage au sort
+              (un rang par joueur) qui départage les égalités parfaites
+     qualifiersPerPool: nombre de qualifiés par poule (1 ou 2)
+     live:    match ouvert dans la fenêtre de score : { pool, round, index, draft? } | null
+              (pool = numéro de la poule, ou null pour un match du tableau)
    }
 */
 
 let state = loadState();
 
 // Variables d'interface (non sauvegardées)
-let openDialog = null; // fenêtre ouverte : "start", "redraw", "reset", "import", "import-menu",
-// "import-error", "paste", "export-manual"
+let openDialog = null; // fenêtre ouverte : "start", "start-bracket", "start-pools", "redraw", "reset",
+// "back-to-pools", "edit-players", "import", "import-menu", "import-error", "paste", "export-manual"
+let poolSettings = { size: 4, qualifiers: 2 }; // réglages de la fenêtre "start-pools"
 let pendingImport = null; // tournoi importé en attente de confirmation
 let importMessage = ""; // message d'erreur d'import
 let manualExport = { text: "", filename: "", reason: "" };
@@ -64,6 +77,8 @@ function createEmptyState() {
 		slots: [],
 		choices: [],
 		scores: [],
+		pools: [],
+		qualifiersPerPool: 2,
 		live: null,
 	};
 }
@@ -198,7 +213,12 @@ function createBracket() {
 			i < pairedPlayers ? i : pairedPlayers + 2 * (i - pairedPlayers);
 		slots[slotIndex] = player;
 	});
+	resetBracket(slots);
+}
 
+// Enregistre les places du premier tour et vide tous les résultats du tableau
+function resetBracket(slots) {
+	const size = slots.length;
 	state.slots = slots;
 	state.choices = [];
 	state.scores = [];
@@ -255,6 +275,7 @@ function getWinnerName(match) {
 }
 
 function getChampion() {
+	if (state.phase !== "bracket") return null;
 	const rounds = computeMatches();
 	return getWinnerName(rounds[rounds.length - 1][0]);
 }
@@ -273,24 +294,34 @@ function clearLaterRounds(round, index) {
 }
 
 // Un score où le vainqueur désigné a moins de points que son adversaire est incohérent : on l'efface
-function dropScoreIfContradicting(round, index) {
-	const score = state.scores[round][index];
-	const winner = state.choices[round][index];
+function dropScoreIfContradicting(pool, round, index) {
+	const score = scoresOf(pool, round)[index];
+	const winner = choicesOf(pool, round)[index];
 	if (!score || !winner || score[0] === score[1]) return;
 	const winnerPoints = score[winner === "a" ? 0 : 1];
 	const loserPoints = score[winner === "a" ? 1 : 0];
-	if (winnerPoints < loserPoints) state.scores[round][index] = null;
+	if (winnerPoints < loserPoints) scoresOf(pool, round)[index] = null;
+}
+
+// Résultats et scores qui contiennent un match : ceux d'une poule, ou ceux d'un tour du tableau
+function choicesOf(pool, round) {
+	return pool === null ? state.choices[round] : state.pools[pool].choices;
+}
+
+function scoresOf(pool, round) {
+	return pool === null ? state.scores[round] : state.pools[pool].scores;
 }
 
 // Désigne un vainqueur ou un perdant ; un second clic sur le même bouton annule le choix
-function setResult(round, index, side, result) {
+function setResult(pool, round, index, side, result) {
 	const wantedWinner = result === "win" ? side : otherSide(side);
 	const hadChampion = Boolean(getChampion());
 
-	const current = state.choices[round][index];
-	state.choices[round][index] = current === wantedWinner ? null : wantedWinner;
-	dropScoreIfContradicting(round, index);
-	clearLaterRounds(round, index);
+	const choices = choicesOf(pool, round);
+	const current = choices[index];
+	choices[index] = current === wantedWinner ? null : wantedWinner;
+	dropScoreIfContradicting(pool, round, index);
+	if (pool === null) clearLaterRounds(round, index);
 
 	saveAndRender();
 	if (!hadChampion && getChampion()) launchConfetti();
@@ -334,6 +365,212 @@ function matchTitle(matchCount) {
 	return titles[matchCount] || "Seizième de finale";
 }
 
+/* --- Poules --- */
+
+// Tailles des poules : proches de la taille visée, jamais moins de MIN_POOL_SIZE joueurs,
+// et un joueur d'écart au maximum entre deux poules
+function poolSizes(playerCount, targetSize) {
+	const poolCount = Math.max(
+		2,
+		Math.min(
+			Math.round(playerCount / targetSize),
+			Math.floor(playerCount / MIN_POOL_SIZE),
+		),
+	);
+	return splitEvenly(playerCount, poolCount);
+}
+
+function splitEvenly(playerCount, poolCount) {
+	const base = Math.floor(playerCount / poolCount);
+	const extra = playerCount % poolCount;
+	return Array.from({ length: poolCount }, (_, i) => base + (i < extra ? 1 : 0));
+}
+
+// Matchs d'une poule (chacun rencontre tous les autres), sous forme de paires de numéros de joueurs.
+// Méthode du tourniquet : les matchs d'un même joueur sont espacés.
+function poolPairings(playerCount) {
+	const wheel = Array.from({ length: playerCount }, (_, i) => i);
+	if (playerCount % 2 === 1) wheel.push(null); // null = au repos
+	const pairings = [];
+	for (let day = 0; day < wheel.length - 1; day++) {
+		for (let i = 0; i < wheel.length / 2; i++) {
+			const a = wheel[i];
+			const b = wheel[wheel.length - 1 - i];
+			if (a !== null && b !== null) pairings.push([a, b]);
+		}
+		wheel.splice(1, 0, wheel.pop());
+	}
+	return pairings;
+}
+
+function poolName(poolIndex) {
+	return `Poule ${String.fromCharCode(65 + poolIndex)}`;
+}
+
+// Répartit les joueurs dans les poules en suivant l'ordre de la liste
+function createPools(sizes) {
+	let start = 0;
+	state.pools = sizes.map((size) => {
+		const players = state.players.slice(start, start + size);
+		start += size;
+		const matchCount = poolPairings(size).length;
+		const lots = players.map((_, i) => i);
+		shuffle(lots);
+		return {
+			players,
+			choices: new Array(matchCount).fill(null),
+			scores: new Array(matchCount).fill(null),
+			lots,
+		};
+	});
+	state.slots = [];
+	state.choices = [];
+	state.scores = [];
+	state.live = null;
+}
+
+function computePoolMatches(pool) {
+	return poolPairings(pool.players.length).map(([a, b], index) => ({
+		playerA: pool.players[a],
+		playerB: pool.players[b],
+		winner: pool.choices[index],
+		isFirstRound: false,
+	}));
+}
+
+function isPoolComplete(pool) {
+	return pool.choices.every(Boolean);
+}
+
+function hasPoolResults() {
+	return state.pools.some((pool) => pool.choices.some(Boolean));
+}
+
+// Classement d'une poule : victoires, puis confrontations directes entre joueurs à égalité,
+// puis différence de points, puis tirage au sort.
+// La différence de points ne compte que si tous les matchs terminés ont un score.
+function rankPool(pool) {
+	const rows = pool.players.map((name, player) => ({
+		name,
+		player,
+		played: 0,
+		wins: 0,
+		diff: 0,
+	}));
+	const results = []; // { winner, loser } en numéros de joueurs
+	let hasAllScores = true;
+
+	poolPairings(pool.players.length).forEach(([a, b], index) => {
+		const choice = pool.choices[index];
+		if (!choice) return;
+		const score = pool.scores[index];
+		if (score) {
+			rows[a].diff += score[0] - score[1];
+			rows[b].diff += score[1] - score[0];
+		} else {
+			hasAllScores = false;
+		}
+		rows[a].played++;
+		rows[b].played++;
+		const winner = choice === "a" ? a : b;
+		rows[winner].wins++;
+		results.push({ winner, loser: choice === "a" ? b : a });
+	});
+
+	let usedLots = false;
+
+	// Trie un groupe selon une valeur, puis départage chaque sous-groupe resté à égalité
+	const sortBy = (group, valueOf, breakTie) => {
+		const values = new Map(group.map((row) => [row, valueOf(row)]));
+		const distinct = [...new Set(values.values())].sort((x, y) => y - x);
+		return distinct.flatMap((value) => {
+			const tied = group.filter((row) => values.get(row) === value);
+			return tied.length > 1 ? breakTie(tied, distinct.length > 1) : tied;
+		});
+	};
+	const byLots = (group) => {
+		usedLots = true;
+		return sortBy(group, (row) => -pool.lots[row.player]);
+	};
+	const byDiff = (group) =>
+		hasAllScores ? sortBy(group, (row) => row.diff, byLots) : byLots(group);
+	const byHeadToHead = (group) => {
+		const members = new Set(group.map((row) => row.player));
+		const winsInGroup = (row) =>
+			results.filter(
+				(result) => result.winner === row.player && members.has(result.loser),
+			).length;
+		return sortBy(group, winsInGroup, (tied, wasSplit) =>
+			wasSplit ? byHeadToHead(tied) : byDiff(tied),
+		);
+	};
+
+	return {
+		rows: sortBy(rows, (row) => row.wins, byHeadToHead),
+		hasAllScores,
+		usedLots,
+	};
+}
+
+// Ordre des têtes de série dans le tableau : la 1 et la 2 ne se croisent qu'en finale.
+// seedOrder(8) = [1, 8, 4, 5, 2, 7, 3, 6]
+function seedOrder(size) {
+	let order = [1];
+	while (order.length < size) {
+		const total = order.length * 2 + 1;
+		order = order.flatMap((seed) => [seed, total - seed]);
+	}
+	return order;
+}
+
+// Construit le tableau final à partir du classement des poules.
+// Les premiers de poule sont les têtes de série, donc les exemptés s'il en faut ; chaque deuxième
+// est placé dans la moitié opposée à celle du premier de sa poule (ils ne se recroisent qu'en finale).
+function createBracketFromPools() {
+	const rankings = state.pools.map(rankPool);
+	const diffCounts = rankings.every((ranking) => ranking.hasAllScores);
+
+	// Joueurs arrivés à une même place, du meilleur au moins bon. Les poules n'ont pas
+	// toutes la même taille : on compare des moyennes par match.
+	const finishers = (place) =>
+		rankings
+			.map((ranking, pool) => ({ ...ranking.rows[place], pool }))
+			.sort(
+				(x, y) =>
+					y.wins / y.played - x.wins / x.played ||
+					(diffCounts ? y.diff / y.played - x.diff / x.played : 0),
+			);
+
+	const poolCount = state.pools.length;
+	const playerCount = poolCount * state.qualifiersPerPool;
+	let size = 2;
+	while (size < playerCount) size *= 2;
+
+	const order = seedOrder(size);
+	const isTopHalf = (seed) => order.indexOf(seed) < size / 2;
+	const playerBySeed = {};
+	const firstSeedOfPool = {};
+	finishers(0).forEach((row, i) => {
+		playerBySeed[i + 1] = row.name;
+		firstSeedOfPool[row.pool] = i + 1;
+	});
+
+	if (state.qualifiersPerPool === 2) {
+		const freeSeeds = Array.from(
+			{ length: poolCount },
+			(_, i) => poolCount + 1 + i,
+		);
+		finishers(1).forEach((row) => {
+			const firstIsTop = isTopHalf(firstSeedOfPool[row.pool]);
+			const position = freeSeeds.findIndex(
+				(seed) => isTopHalf(seed) !== firstIsTop,
+			);
+			playerBySeed[freeSeeds.splice(position, 1)[0]] = row.name;
+		});
+	}
+	resetBracket(order.map((seed) => playerBySeed[seed] || null));
+}
+
 /* ---------- 5. Affichage ---------- */
 
 function render() {
@@ -351,6 +588,8 @@ function render() {
 		html = renderNameScreen();
 	} else if (state.phase === "players") {
 		html = renderPlayersScreen();
+	} else if (state.phase === "pools") {
+		html = renderPoolsScreen() + renderLiveDialog();
 	} else {
 		const rounds = computeMatches();
 		html = renderBracketScreen(rounds) + renderLiveDialog(rounds);
@@ -377,7 +616,9 @@ function render() {
 	bindActionButtons();
 	bindNameScreen();
 	bindPlayersScreen();
+	bindPoolsScreen();
 	bindBracketScreen();
+	bindMatches();
 }
 
 /* --- Écran 1 : nom du tournoi --- */
@@ -437,7 +678,7 @@ function renderPlayersScreen() {
         <div>
           <br>
           <p class="hint">Le tournoi va bientôt commencer ! (${MAX_PLAYERS} joueurs max).<br>
-          Au lancement, tu choisiras si le tableau suit l’ordre de cette liste, ou si les places sont tirées au sort.</p>
+          Au lancement, tu choisiras entre un tableau direct et des poules avant le tableau final, dans l’ordre de cette liste ou par tirage au sort.</p>
           <div class="panel panel--flat">
             <h2>Nom du prochain joueur</h2>
             <div class="row">
@@ -452,7 +693,96 @@ function renderPlayersScreen() {
     </div>`;
 }
 
-/* --- Écran 3 : tableau --- */
+/* --- Écran 3 (facultatif) : poules --- */
+
+function renderPoolsScreen() {
+	const choices = state.pools.flatMap((pool) => pool.choices);
+	const playedCount = choices.filter(Boolean).length;
+	const isComplete = playedCount === choices.length;
+	const progress = isComplete
+		? "Poules terminées"
+		: `${playedCount} / ${choices.length} matchs joués`;
+	const qualifiedLabel =
+		state.qualifiersPerPool === 1
+			? "Le premier de chaque poule est qualifié"
+			: "Les deux premiers de chaque poule sont qualifiés";
+
+	return `
+    <div class="screen">
+      <div class="topbar">
+        <h1>${escapeHtml(state.name)}</h1>
+        <span class="progress-pill">${progress}</span>
+        <div class="row">
+          <button class="btn btn--ghost" data-action="export">Exporter</button>
+          <button class="btn btn--ghost" data-action="import">Importer</button>
+          <button class="btn btn--ghost" id="redraw-btn">Nouveau tirage</button>
+          <button class="btn btn--ghost" id="back-to-players-btn">Modifier les joueurs</button>
+          <button class="btn btn--ghost" id="new-tournament-btn">Nouveau tournoi</button>
+        </div>
+      </div>
+      <div class="pools">${state.pools.map(renderPool).join("")}</div>
+      <div class="pools-footer">
+        <p class="hint">${qualifiedLabel}. En cas d’égalité : confrontation directe, puis différence de points si tous les scores sont saisis, puis tirage au sort.</p>
+        <button class="btn btn--full" id="to-bracket-btn"${isComplete ? "" : " disabled"}>Passer au tableau final</button>
+      </div>
+    </div>`;
+}
+
+function renderPool(pool, poolIndex) {
+	const ranking = rankPool(pool);
+	const isComplete = isPoolComplete(pool);
+
+	const rows = ranking.rows
+		.map((row, place) => {
+			const isQualified = isComplete && place < state.qualifiersPerPool;
+			const diff = ranking.hasAllScores
+				? `${row.diff > 0 ? "+" : ""}${row.diff}`
+				: "–";
+			return `
+          <tr${isQualified ? ' class="is-qualified"' : ""}>
+            <td>${place + 1}</td>
+            <th scope="row"><span class="player-label">${avatarHtml(row.name)}<span class="player-name">${escapeHtml(row.name)}</span></span></th>
+            <td>${row.wins}</td>
+            <td>${row.played - row.wins}</td>
+            <td>${diff}</td>
+          </tr>`;
+		})
+		.join("");
+
+	const matches = computePoolMatches(pool)
+		.map(
+			(match, index) => `
+        <div class="match">
+          ${renderPlayerRow(match, "a", 0, index, poolIndex)}
+          ${renderPlayerRow(match, "b", 0, index, poolIndex)}
+          ${renderLiveButton(match, 0, index, poolIndex)}
+        </div>`,
+		)
+		.join("");
+
+	const lotsNote =
+		isComplete && ranking.usedLots
+			? `<p class="hint hint--top">Égalité parfaite départagée par tirage au sort.</p>`
+			: "";
+
+	return `
+    <section class="panel panel--flat pool" aria-label="${poolName(poolIndex)}">
+      <h2>${poolName(poolIndex)}</h2>
+      <table class="standings">
+        <thead><tr>
+          <th scope="col">#</th><th scope="col">Joueur</th>
+          <th scope="col"><abbr title="Victoires">V</abbr></th>
+          <th scope="col"><abbr title="Défaites">D</abbr></th>
+          <th scope="col"><abbr title="Différence de points">Diff.</abbr></th>
+        </tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+      ${lotsNote}
+      <div class="pool-matches">${matches}</div>
+    </section>`;
+}
+
+/* --- Écran 4 : tableau --- */
 
 function renderBracketScreen(rounds) {
 	const lastRound = rounds.length - 1;
@@ -468,7 +798,8 @@ function renderBracketScreen(rounds) {
 		(total, round) => total + round.filter(Boolean).length,
 		0,
 	);
-	const totalMatches = state.players.length - 1;
+	const totalMatches = state.slots.filter(Boolean).length - 1;
+	const hasPools = state.pools.length > 0;
 	const progress = champion
 		? "Tournoi terminé"
 		: `${playedCount} / ${totalMatches} matchs joués`;
@@ -486,7 +817,11 @@ function renderBracketScreen(rounds) {
         <div class="row">
           <button class="btn btn--ghost" data-action="export">Exporter</button>
           <button class="btn btn--ghost" data-action="import">Importer</button>
-          <button class="btn btn--ghost" id="redraw-btn">Nouveau tirage</button>
+          ${
+						hasPools
+							? `<button class="btn btn--ghost" id="back-to-pools-btn">Retour aux poules</button>`
+							: `<button class="btn btn--ghost" id="redraw-btn">Nouveau tirage</button>`
+					}
           <button class="btn btn--ghost" id="back-to-players-btn">Modifier les joueurs</button>
           <button class="btn btn--ghost" id="new-tournament-btn">Nouveau tournoi</button>
         </div>
@@ -543,7 +878,12 @@ function renderMatch(rounds, round, index, linkClass) {
     </div>`;
 }
 
-function renderPlayerRow(match, side, round, index) {
+// Repère les boutons d'un match de poule (rien pour un match du tableau)
+function poolAttribute(pool) {
+	return pool === null ? "" : `data-pool="${pool}"`;
+}
+
+function renderPlayerRow(match, side, round, index, pool = null) {
 	const name = side === "a" ? match.playerA : match.playerB;
 	const opponent = side === "a" ? match.playerB : match.playerA;
 
@@ -557,7 +897,7 @@ function renderPlayerRow(match, side, round, index) {
 	if (match.winner)
 		statusClass = match.winner === side ? " player--win" : " player--lose";
 
-	const score = state.scores[round][index];
+	const score = scoresOf(pool, round)[index];
 	const scoreHtml = score
 		? `<span class="score">${score[side === "a" ? 0 : 1]}</span>`
 		: "";
@@ -565,7 +905,7 @@ function renderPlayerRow(match, side, round, index) {
 	// Les boutons ✓ / ✕ n'apparaissent que si l'adversaire est connu
 	let buttons = "";
 	if (opponent) {
-		const position = `data-round="${round}" data-index="${index}" data-side="${side}"`;
+		const position = `${poolAttribute(pool)} data-round="${round}" data-index="${index}" data-side="${side}"`;
 		const isWinner = match.winner === side;
 		const isLoser = Boolean(match.winner) && match.winner !== side;
 		buttons = `
@@ -577,10 +917,10 @@ function renderPlayerRow(match, side, round, index) {
 }
 
 // Bouton sous un match : lancer le direct, reprendre le direct, ajouter ou modifier un score
-function renderLiveButton(match, round, index) {
+function renderLiveButton(match, round, index, pool = null) {
 	if (!match.playerA || !match.playerB) return "";
 
-	const score = state.scores[round][index];
+	const score = scoresOf(pool, round)[index];
 	const isDecided = Boolean(match.winner);
 
 	let label;
@@ -593,7 +933,7 @@ function renderLiveButton(match, round, index) {
 	}
 
 	const runningClass = score && !isDecided ? " live-btn--running" : "";
-	return `<button class="live-btn${runningClass}" data-live-button data-decided="${isDecided ? 1 : 0}" data-round="${round}" data-index="${index}">${label}</button>`;
+	return `<button class="live-btn${runningClass}" data-live-button data-decided="${isDecided ? 1 : 0}" ${poolAttribute(pool)} data-round="${round}" data-index="${index}">${label}</button>`;
 }
 
 /* --- Fenêtre de score (match en direct ou modification d'un score) --- */
@@ -602,32 +942,36 @@ function renderLiveDialog(rounds) {
 	if (!state.live) return "";
 
 	const { round, index } = state.live;
-	const match = rounds[round] && rounds[round][index];
+	const pool = state.live.pool ?? null;
+	const match =
+		pool === null
+			? rounds[round] && rounds[round][index]
+			: computePoolMatches(state.pools[pool])[index];
 	if (!match || !match.playerA || !match.playerB) {
 		state.live = null;
 		return "";
 	}
 
+	const savedScore = scoresOf(pool, round)[index];
+
 	// Match déjà terminé : on modifie un brouillon, enregistré seulement avec "Enregistrer"
 	const isEditing = Boolean(match.winner);
 	if (isEditing && !state.live.draft) {
-		state.live.draft = [...(state.scores[round][index] || [0, 0])];
+		state.live.draft = [...(savedScore || [0, 0])];
 	}
-	const score = isEditing
-		? state.live.draft
-		: state.scores[round][index] || [0, 0];
+	const score = isEditing ? state.live.draft : savedScore || [0, 0];
 
 	const isTie = score[0] === score[1];
 	const winnerLeads =
 		match.winner === "a" ? score[0] > score[1] : score[1] > score[0];
 	const canSave = isEditing && (isTie || winnerLeads);
 
-	const title = `${isEditing ? "Score du match" : `<i class="live-dot"></i>Match en direct`} – ${matchTitle(rounds[round].length)}`;
+	const title = `${isEditing ? "Score du match" : `<i class="live-dot"></i>Match en direct`} – ${pool === null ? matchTitle(rounds[round].length) : poolName(pool)}`;
 
 	let actions;
 	if (isEditing) {
 		actions = `<button class="btn" id="live-save-btn"${canSave ? "" : " disabled"}>Enregistrer</button>`;
-		if (state.scores[round][index]) {
+		if (savedScore) {
 			actions += `<button class="btn btn--ghost" id="live-clear-btn">Supprimer le score</button>`;
 		}
 	} else {
@@ -643,7 +987,9 @@ function renderLiveDialog(rounds) {
 	} else {
 		note = isTie
 			? "Égalité : il faut un vainqueur pour terminer le match."
-			: "Le joueur avec le plus de points passe au tour suivant.";
+			: pool === null
+				? "Le joueur avec le plus de points passe au tour suivant."
+				: "Le joueur avec le plus de points remporte le match.";
 	}
 
 	return `
@@ -682,7 +1028,43 @@ function renderLivePlayer(side, name, points) {
 
 function getDialogContent() {
 	switch (openDialog) {
-		case "start":
+		case "start": {
+			const canUsePools = state.players.length >= MIN_POOL_PLAYERS;
+			return {
+				title: "Comment se joue le tournoi ?",
+				message: `Tableau direct : élimination dès le premier match. Poules puis tableau final : chacun affronte tous les joueurs de sa poule, et les meilleurs passent au tableau.${
+					canUsePools
+						? ""
+						: ` Il faut au moins ${MIN_POOL_PLAYERS} joueurs pour faire des poules.`
+				}`,
+				buttons: `<button class="btn" data-dialog-action="format-bracket">Tableau direct</button>
+                  <button class="btn" data-dialog-action="format-pools"${canUsePools ? "" : " disabled"}>Poules puis tableau final</button>`,
+			};
+		}
+		case "start-pools":
+			return {
+				title: "Comment former les poules ?",
+				message:
+					"Suivre l’ordre de la liste : les premiers forment la poule A, les suivants la poule B, etc. Sinon, les poules sont tirées au sort.",
+				field: renderPoolSettings(),
+				buttons: `<button class="btn" data-dialog-action="order">Suivre l’ordre de la liste</button>
+                  <button class="btn" data-dialog-action="shuffle">Tirer au sort</button>`,
+			};
+		case "back-to-pools":
+			return {
+				title: "Revenir aux poules ?",
+				message:
+					"Les résultats du tableau final seront effacés. Ceux des poules sont conservés.",
+				buttons: `<button class="btn" data-dialog-action="confirm">Revenir aux poules</button>`,
+			};
+		case "edit-players":
+			return {
+				title: "Modifier les joueurs ?",
+				message:
+					"Les poules seront à refaire : tous les résultats déjà saisis seront effacés.",
+				buttons: `<button class="btn" data-dialog-action="confirm">Effacer et modifier</button>`,
+			};
+		case "start-bracket":
 			return {
 				title: "Comment former le tableau ?",
 				message:
@@ -739,6 +1121,31 @@ function getDialogContent() {
 	}
 }
 
+// Réglages de la fenêtre "start-pools" : taille des poules, qualifiés, et aperçu du résultat
+function renderPoolSettings() {
+	const options = (setting, label, values) => `
+        <div class="setting" role="group" aria-label="${label}">
+          <span>${label}</span>
+          <div class="setting-options">${values
+						.map(
+							(value) =>
+								`<button class="setting-btn" data-setting="${setting}" data-value="${value}" aria-pressed="${poolSettings[setting] === value}">${value}</button>`,
+						)
+						.join("")}</div>
+        </div>`;
+
+	const playerCount = state.players.length;
+	const sizes = poolSizes(playerCount, poolSettings.size);
+	const matchCount = sizes.reduce(
+		(total, size) => total + (size * (size - 1)) / 2,
+		0,
+	);
+	return `
+        ${options("size", "Joueurs par poule (environ)", POOL_SIZE_OPTIONS)}
+        ${options("qualifiers", "Qualifiés par poule", QUALIFIER_OPTIONS)}
+        <p class="setting-preview" role="status">${playerCount} joueurs : ${sizes.length} poules (${sizes.join(", ")}), ${matchCount} matchs de poule, ${sizes.length * poolSettings.qualifiers} qualifiés.</p>`;
+}
+
 function renderDialog() {
 	if (!openDialog) return "";
 	const content = getDialogContent();
@@ -769,6 +1176,17 @@ function bindDialog() {
 		button.onclick = () => handleDialogAction(button.dataset.dialogAction);
 	});
 
+	document.querySelectorAll("[data-setting]").forEach((button) => {
+		button.onclick = () => {
+			const { setting, value } = button.dataset;
+			poolSettings[setting] = Number(value);
+			render();
+			document
+				.querySelector(`[data-setting="${setting}"][data-value="${value}"]`)
+				.focus({ preventScroll: true });
+		};
+	});
+
 	const overlay = byId("dialog-overlay");
 	if (!overlay) return;
 	overlay.onclick = (event) => {
@@ -796,6 +1214,11 @@ function handleDialogAction(action) {
 		render();
 		return;
 	}
+	if (action === "format-bracket" || action === "format-pools") {
+		openDialog = action === "format-pools" ? "start-pools" : "start-bracket";
+		render();
+		return;
+	}
 	if (action === "copy") {
 		copyManualExport();
 		return;
@@ -813,13 +1236,23 @@ function handleDialogAction(action) {
 		return;
 	}
 
-	if (dialog === "start") {
+	if (dialog === "start-bracket") {
 		if (action === "shuffle") shuffle(state.players);
+		state.pools = [];
 		createBracket();
 		state.phase = "bracket";
+	} else if (dialog === "start-pools") {
+		if (action === "shuffle") shuffle(state.players);
+		state.qualifiersPerPool = poolSettings.qualifiers;
+		createPools(poolSizes(state.players.length, poolSettings.size));
+		state.phase = "pools";
+		window.scrollTo(0, 0);
 	} else if (dialog === "redraw") {
-		shuffle(state.players);
-		createBracket();
+		redraw();
+	} else if (dialog === "back-to-pools") {
+		returnToPools();
+	} else if (dialog === "edit-players") {
+		returnToPlayers();
 	} else if (dialog === "reset") {
 		state = createEmptyState();
 	} else if (dialog === "import" && pendingImport) {
@@ -904,48 +1337,115 @@ function bindPlayersScreen() {
 	});
 }
 
-/* --- Écran 3 : tableau --- */
+/* --- Écrans 3 et 4 : poules et tableau --- */
 
-function bindBracketScreen() {
-	if (state.phase !== "bracket") return;
+function redraw() {
+	shuffle(state.players);
+	if (state.phase === "pools") {
+		createPools(splitEvenly(state.players.length, state.pools.length));
+	} else {
+		createBracket();
+	}
+}
 
+function returnToPools() {
+	state.phase = "pools";
+	resetBracket([]);
+	window.scrollTo(0, 0);
+}
+
+function returnToPlayers() {
+	state.phase = "players";
+	state.pools = [];
+	state.live = null;
+}
+
+// Boutons de la barre du haut communs aux poules et au tableau
+function bindTournamentButtons() {
 	byId("new-tournament-btn").onclick = () => {
 		openDialog = "reset";
 		render();
 	};
 	byId("back-to-players-btn").onclick = () => {
-		state.phase = "players";
-		state.live = null;
+		if (hasPoolResults()) {
+			openDialog = "edit-players"; // on demande confirmation car les poules seraient perdues
+			render();
+			return;
+		}
+		returnToPlayers();
 		saveAndRender();
 	};
-	byId("redraw-btn").onclick = () => {
-		if (hasResults()) {
+
+	const redrawButton = byId("redraw-btn");
+	if (!redrawButton) return;
+	redrawButton.onclick = () => {
+		if (state.phase === "pools" ? hasPoolResults() : hasResults()) {
 			openDialog = "redraw"; // on demande confirmation car les résultats seraient effacés
 		} else {
-			shuffle(state.players);
-			createBracket();
+			redraw();
 			saveState();
 		}
 		render();
 	};
+}
 
+function bindPoolsScreen() {
+	if (state.phase !== "pools") return;
+	bindTournamentButtons();
+	byId("to-bracket-btn").onclick = () => {
+		createBracketFromPools();
+		state.phase = "bracket";
+		window.scrollTo(0, 0);
+		saveAndRender();
+	};
+}
+
+function bindBracketScreen() {
+	if (state.phase !== "bracket") return;
+	bindTournamentButtons();
+
+	const backToPoolsButton = byId("back-to-pools-btn");
+	if (!backToPoolsButton) return;
+	backToPoolsButton.onclick = () => {
+		if (hasResults()) {
+			openDialog = "back-to-pools";
+			render();
+			return;
+		}
+		returnToPools();
+		saveAndRender();
+	};
+}
+
+// Lit la position d'un match sur l'un de ses boutons
+function matchPosition(button) {
+	const { pool, round, index } = button.dataset;
+	return {
+		pool: pool === undefined ? null : Number(pool),
+		round: Number(round),
+		index: Number(index),
+	};
+}
+
+// Boutons des matchs, identiques dans les poules et dans le tableau
+function bindMatches() {
 	// Boutons ✓ / ✕ à côté des noms
 	document.querySelectorAll(".result-btn").forEach((button) => {
 		button.onclick = () => {
-			const { round, index, side, result } = button.dataset;
-			setResult(Number(round), Number(index), side, result);
+			const { pool, round, index } = matchPosition(button);
+			const { side, result } = button.dataset;
+			setResult(pool, round, index, side, result);
 		};
 	});
 
 	// Bouton sous un match : ouvre la fenêtre de score
 	document.querySelectorAll("[data-live-button]").forEach((button) => {
 		button.onclick = () => {
-			const round = Number(button.dataset.round);
-			const index = Number(button.dataset.index);
+			const { pool, round, index } = matchPosition(button);
 			const isDecided = button.dataset.decided === "1";
-			if (!isDecided)
-				state.scores[round][index] = state.scores[round][index] || [0, 0];
-			state.live = { round, index };
+			const scores = scoresOf(pool, round);
+			if (!isDecided) scores[index] = scores[index] || [0, 0];
+			state.live = { pool, round, index };
 			focusSelector = '[data-score-side="a"][data-delta="1"]';
 			saveAndRender();
 		};
@@ -973,8 +1473,8 @@ function bindLiveDialog() {
 	const saveButton = byId("live-save-btn");
 	if (saveButton) {
 		saveButton.onclick = () => {
-			const { round, index, draft } = state.live;
-			state.scores[round][index] = [...draft];
+			const { pool = null, round, index, draft } = state.live;
+			scoresOf(pool, round)[index] = [...draft];
 			closeLiveDialog();
 		};
 	}
@@ -982,8 +1482,8 @@ function bindLiveDialog() {
 	const clearButton = byId("live-clear-btn");
 	if (clearButton) {
 		clearButton.onclick = () => {
-			const { round, index } = state.live;
-			state.scores[round][index] = null;
+			const { pool = null, round, index } = state.live;
+			scoresOf(pool, round)[index] = null;
 			closeLiveDialog();
 		};
 	}
@@ -997,8 +1497,8 @@ function closeLiveDialog() {
 
 // Ajoute ou retire un point (en direct : score du match ; en modification : brouillon)
 function changeLiveScore(side, delta) {
-	const { round, index, draft } = state.live;
-	const score = draft || state.scores[round][index];
+	const { pool = null, round, index, draft } = state.live;
+	const score = draft || scoresOf(pool, round)[index];
 	const position = side === "a" ? 0 : 1;
 	score[position] = Math.max(0, score[position] + delta);
 	focusSelector = `[data-score-side="${side}"][data-delta="${delta}"]`;
@@ -1007,12 +1507,12 @@ function changeLiveScore(side, delta) {
 
 // "Terminer le match" : le joueur avec le plus de points est désigné vainqueur
 function finishLiveMatch() {
-	const { round, index } = state.live;
-	const score = state.scores[round][index];
+	const { pool = null, round, index } = state.live;
+	const score = scoresOf(pool, round)[index];
 	const hadChampion = Boolean(getChampion());
 
-	state.choices[round][index] = score[0] > score[1] ? "a" : "b";
-	clearLaterRounds(round, index);
+	choicesOf(pool, round)[index] = score[0] > score[1] ? "a" : "b";
+	if (pool === null) clearLaterRounds(round, index);
 	state.live = null;
 	focusSelector = null;
 
@@ -1025,7 +1525,7 @@ function finishLiveMatch() {
 function exportTournament() {
 	const data = {
 		app: "tournamake",
-		version: 2,
+		version: 3,
 		exportedAt: new Date().toISOString(),
 		tournament: {
 			name: state.name,
@@ -1034,6 +1534,8 @@ function exportTournament() {
 			slots: state.slots,
 			choices: state.choices,
 			scores: state.scores,
+			pools: state.pools,
+			qualifiersPerPool: state.qualifiersPerPool,
 		},
 	};
 	const text = JSON.stringify(data, null, 2);
@@ -1094,7 +1596,7 @@ function copyManualExport() {
 
 // Vérifie le contenu d'un export et renvoie un état prêt à l'emploi.
 // Lève une erreur avec un message lisible si le contenu n'est pas valide.
-// Accepte aussi les exports de la version 1 (champs ch, sc).
+// Accepte aussi les exports des versions 1 (champs ch, sc) et 2 (sans poules).
 function parseImport(text) {
 	let data;
 	try {
@@ -1127,20 +1629,35 @@ function parseImport(text) {
 	);
 
 	const phase =
-		tournament.phase === "bracket" || tournament.phase === "players"
+		["players", "pools", "bracket"].includes(tournament.phase)
 			? tournament.phase
 			: "name";
 	const imported = { ...createEmptyState(), phase, name, players };
-	if (phase !== "bracket") return imported;
+	if (phase === "name" || phase === "players") return imported;
+
+	const hasPools =
+		Array.isArray(tournament.pools) && tournament.pools.length > 0;
+	if (hasPools || phase === "pools") {
+		imported.pools = parsePools(tournament.pools, players);
+		imported.qualifiersPerPool = tournament.qualifiersPerPool;
+		if (!QUALIFIER_OPTIONS.includes(imported.qualifiersPerPool))
+			throw new Error("Le nombre de qualifiés par poule est invalide.");
+	}
+	if (phase === "pools") return imported;
+	if (hasPools && !imported.pools.every(isPoolComplete))
+		throw new Error("Les poules ne sont pas terminées.");
+	const entrantCount = hasPools
+		? imported.pools.length * imported.qualifiersPerPool
+		: players.length;
 
 	// Tableau : on vérifie que les places, résultats et scores ont la bonne forme
 	const rawSlots = tournament.slots;
 	const size = Array.isArray(rawSlots) ? rawSlots.length : 0;
 	const sizeIsValid =
 		BRACKET_SIZES.includes(size) &&
-		players.length >= 2 &&
-		players.length <= size &&
-		players.length > size / 2;
+		entrantCount >= 2 &&
+		entrantCount <= size &&
+		entrantCount > size / 2;
 	if (!sizeIsValid) throw new Error("Le tableau est invalide.");
 
 	const slots = rawSlots.map((slot) =>
@@ -1153,7 +1670,7 @@ function parseImport(text) {
 	const slotsAreValid =
 		slots.every(
 			(slot) => slot === null || (slot !== undefined && players.includes(slot)),
-		) && slots.filter(Boolean).length === players.length;
+		) && slots.filter(Boolean).length === entrantCount;
 	if (!slotsAreValid)
 		throw new Error("Les places du tableau ne correspondent pas aux joueurs.");
 
@@ -1186,6 +1703,54 @@ function parseImport(text) {
 		imported.scores.push(roundScores.map(sanitizeScore));
 	}
 	return imported;
+}
+
+// Vérifie les poules d'un export : chaque joueur doit être dans une poule, et une seule
+function parsePools(rawPools, players) {
+	const invalid = new Error("Les poules sont invalides.");
+	if (!Array.isArray(rawPools) || rawPools.length < 2) throw invalid;
+
+	const pools = rawPools.map((raw) => {
+		const isValid =
+			raw &&
+			Array.isArray(raw.players) &&
+			raw.players.length >= MIN_POOL_SIZE &&
+			raw.players.length <= MAX_PLAYERS &&
+			raw.players.every((player) => typeof player === "string");
+		if (!isValid) throw invalid;
+
+		const size = raw.players.length;
+		const matchCount = poolPairings(size).length;
+		const choicesAreValid =
+			Array.isArray(raw.choices) &&
+			raw.choices.length === matchCount &&
+			raw.choices.every(
+				(choice) => choice === null || choice === "a" || choice === "b",
+			);
+		const lotsAreValid =
+			Array.isArray(raw.lots) &&
+			raw.lots.length === size &&
+			raw.players.every((_, i) => raw.lots.includes(i));
+		if (!choicesAreValid || !lotsAreValid) throw invalid;
+
+		const hasScores =
+			Array.isArray(raw.scores) && raw.scores.length === matchCount;
+		return {
+			players: raw.players.map((player) =>
+				player.trim().slice(0, MAX_PLAYER_NAME_LENGTH),
+			),
+			choices: [...raw.choices],
+			scores: hasScores
+				? raw.scores.map(sanitizeScore)
+				: new Array(matchCount).fill(null),
+			lots: [...raw.lots],
+		};
+	});
+
+	const sorted = (names) => JSON.stringify([...names].sort());
+	if (sorted(pools.flatMap((pool) => pool.players)) !== sorted(players))
+		throw invalid;
+	return pools;
 }
 
 // Un score valide est une paire d'entiers entre 0 et MAX_SCORE ; sinon on l'ignore
